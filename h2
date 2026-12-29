@@ -468,3 +468,132 @@ cat > "$LAB_DIR/tester/probes.json" <<'__LAB_EOF__'
   "cmd": "seq 3",
   "real": "^1\n2\n3",
   "why": "Cowrieは「実在するが中身を再現していないプログラム」を、何も出力せず成功扱いにする（shell/protocol.py の is_native_elf 分岐）。本物は実
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+手で打てる形のスキャンコマンドを実機で確かめ、根拠URLも裏を取ります。
+setup.shで起動した状態で、P=2222がCowrie、P=2224が本物です。同じコマンドをPだけ変えて打ち比べてください。以下は全部、Cowrie 3.1.14とUbuntu 24.04の本物（OpenSSH 9.6p1）で実行した結果です。
+スキャン系（ログイン不要）
+まず接続先を決めます。
+P=2222
+1. バナー
+nc -w 3 127.0.0.1 $P </dev/null | head -1
+Cowrie：SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3
+本物：実際に入っている版
+根拠：Cowrieのバナーは設定値を表示しているだけです。単独では判定できず、2以降との矛盾を見ます。
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L765
+2. 対応方式の一覧（一番おすすめ）
+nmap -Pn -sV -p $P --script ssh2-enum-algos 127.0.0.1
+見る行
+Cowrie
+本物
+鍵交換
+mlkem768x25519-sha256あり
+なし
+ホスト鍵
+ssh-rsaだけ
+rsa-sha2-512/256
+暗号
+3des-cbc、cast128-cbc
+chacha20-poly1305
+MAC
+hmac-md5
+umac-*、*-etm
+根拠（鍵交換）：この方式が加わったのはOpenSSH 9.9なので、9.2p1を名乗るサーバーが出すのは矛盾です。
+https://www.openssh.com/pq.html  (openssh)
+根拠（ホスト鍵）：8.8でSHA-1を使うRSA署名が既定で無効になりました。
+https://www.openssh.com/txt/release-8.8  (openssh)
+根拠（暗号・MAC）：Cowrieの既定値です。
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L784
+3. 版2.2を名乗る
+(sleep 1; printf 'SSH-2.2-OpenSSH\r\n'; sleep 1) | nc -w 3 127.0.0.1 $P | strings | head -3
+Cowrie：Protocol major versions differ.と返して切断
+本物：鍵交換へ進み、方式の一覧が流れる
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/ssh/transport.py#L144
+4. SSH以外の文字を送る
+(sleep 1; printf 'GET / HTTP/1.0\r\n\r\n'; sleep 1) | nc -w 3 127.0.0.1 $P | od -c | tail -3
+Cowrie：末尾が\nだけ
+本物：末尾が\r \n
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/ssh/transport.py#L187
+5. 規格外の長さのパケット
+(sleep 1; printf 'SSH-2.0-test\r\n\0\0\0\011\004AAAAAAAAAAAAAAAAAAAA'; sleep 1) | nc -w 3 127.0.0.1 $P | strings | grep 'bad packet'
+Cowrie：bad packet mod (13%8 == 5)
+本物：何も出ない
+根拠：Cowrieが使う通信部品Twisted Conchの文言です。
+https://github.com/twisted/twisted/blob/twisted-26.10.0/src/twisted/conch/ssh/transport.py#L699
+6. 署名方式の一覧
+ssh -v -F /dev/null -p $P -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=none root@127.0.0.1 2>&1 | grep server-sig-algs
+Cowrie：ssh-rsaを含む3種類だけ
+本物：rsa-sha2-512などを含む8種類
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L736
+7. Telnetの最初の応答（Cowrieは2223、本物は2225）
+nc -w 3 127.0.0.1 2223 </dev/null | od -An -tx1
+nc -w 3 127.0.0.1 2225 </dev/null | od -An -tx1
+Cowrie：ff fd 1f（画面サイズだけ）の直後にlogin: 
+本物：ff fb 25 ff fb 26 ff fd 18 …と7項目を交渉
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/telnet/userauth.py#L76
+3〜5の、通信のずれで見分ける考え方は、数千の差から見分けられると示した2018年の論文が元です。
+https://www.cl.cam.ac.uk/%7Eamv42/papers/vetterl-clayton-bitter-harvest-woot-18.pdf  (cl.cam.ac.uk)
+ログイン後
+パスワードはどちらもprobe123です。
+ssh -p $P -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1
+コマンド
+Cowrie
+本物
+根拠
+ssh -V
+7.9p1
+バナーと同じ版
+①
+busybox | head -1
+1.20.2（全文が出る）
+1.36.1の1行
+②
+ls -lL /bin/ls; wc -c < /bin/ls
+151344と336
+同じ数値
+③
+seq 3
+空
+1 2 3
+④
+echo test | md5sum
+空
+d8e8fca2…
+④
+timeout 1 sleep 5; echo $?
+0
+124
+④
+getconf PAGE_SIZE
+32
+4096
+⑤
+echo {1..5}
+{1..5}
+1 2 3 4 5
+⑥
+type cd
+command not found
+組み込みと表示
+⑥
+① バナーとは別の設定値：https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L656
+② 固定の文字列：https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/commands/busybox.py#L17
+③ lsは登録上のサイズ、wcは実際に入っている代用データを数える（実測からの判断）
+④ 中身を再現していないプログラムは、無言で成功扱い：https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/shell/protocol.py#L290
+⑤ 中身が32だけの固定ファイル：https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/txtcmds/usr/bin/getconf
+⑥ Bashではなく、Pythonで書いた独自のシェル：https://github.com/cowrie/cowrie/tree/v3.1.14/src/cowrie/shell
+判定の目安：スキャンの2で版との矛盾が出て、3〜5のどれかも該当すれば、Cowrieの可能性が高いです。ただし2の暗号や署名方式は設定で変えられます。
+残りを含む全58項目はcowrie-command-list.mdにあります。setup.shの実行中にも、打ったコマンドと両方の応答を1件ずつ画面に出すようにしますか？
