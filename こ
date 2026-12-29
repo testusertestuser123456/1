@@ -1,0 +1,33 @@
+1. ソースコード
+modules/caddyhttp/server.goの489行目です。版ごとにコードを取り出して確認しました。
+// v2.11.0、v2.11.1（どちらも同じ）
+if r.Host == "" {
+
+// v2.11.2
+if r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.Host == "" {
+v2.10.2には、このチェック自体がありません。
+v2.11.0: https://github.com/caddyserver/caddy/blob/v2.11.0/modules/caddyhttp/server.go#L489
+v2.11.1: https://github.com/caddyserver/caddy/blob/v2.11.1/modules/caddyhttp/server.go#L489
+v2.11.2: https://github.com/caddyserver/caddy/blob/v2.11.2/modules/caddyhttp/server.go#L489
+2. 変更したコミット
+追加（2026年1月30日）「Reject invalid Host header (fix #7449)」
+https://github.com/caddyserver/caddy/commit/7d24124430ed8a2bfc3aa0625a742082361e3ff8
+修正（2026年2月27日）「Limit empty Host check to HTTP/1.1」
+https://github.com/caddyserver/caddy/commit/eac02ee98f9f61d79ae774aa49aa102ddf2076ba
+きっかけのissue
+https://github.com/caddyserver/caddy/issues/7449
+3. 規格（RFC 9112 3.2節）
+Hostがないとき400が義務になるのはHTTP/1.1だけで、HTTP/1.0は受け入れても拒否してもよいとされています。つまり2.11.0と2.11.1の動作は規格違反ではなく、必要以上に厳しかったということです。  (mda2av.github.io)
+原文: https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2
+4. HTTP/1.1・Hostなしの400はGo側
+Goのnet/http/server.goの1022〜1023行目に、HTTP/1.1以上でHostがなければmissing required Host headerを返す処理があります。手元で返ってきた文言とも一致しました。
+https://github.com/golang/go/blob/go1.26.0/src/net/http/server.go#L1022-L1023
+5. 実測（HTTP/1.0・Hostなし）
+2.10.2   HTTP/1.0 200 OK
+2.11.1   HTTP/1.0 400 Bad Request
+2.11.2   HTTP/1.0 200 OK
+2.11.9   HTTP/1.0 200 OK
+確認できていないこと
+修正の理由は推測です。 コミットには題名しかなく、「HTTP/1.0まで拒否していたので直した」は、題名とコードの差から読み取りました。
+issue #7449の本文は読めていません。 ここからGitHubのページを開けないためです。コードとコミットは、リポジトリを取得して直接読みました。URLはそれをもとに組み立てたもので、表示は確認していません。
+2.11.0は動かしていません。 コードが2.11.1と同じ、という点だけが根拠です。
