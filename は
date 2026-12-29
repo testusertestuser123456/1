@@ -1,0 +1,35 @@
+Cowrieは、SSHとTelnetのサーバーを装い、
+攻撃者のログイン試行や侵入後の操作を記録するハニーポットです。
+Kippoの後継で、Python製
+
+動作モード
+シェル（標準）：Pythonで作った偽のUNIX環境が応答する  (github)
+プロキシ：別のシステムやQEMUの仮想マシンに通信を中継する  (github)
+LLM：コマンドへの返答を言語モデルがその場で作る  (pypi)
+
+主な使われ方
+試されたID・パスワードの収集
+侵入後のコマンドの記録と再生
+送り込まれたファイルの保存（マルウェア解析用）  (github)
+JSON形式のログによる統計分析
+
+攻撃解析
+https://isc.sans.edu/diary/32024
+
+ハニーポット判定が疑われる例（2026年12月）：計算式を送ると、Cowrieは答えの126074ではなく「)」を返した。
+ただし、攻撃者が見破る目的だったかは断定されていません
+https://isc.sans.edu/diary/33546
+
+国内の小規模観測：自宅に置いて1週間で102,961件の攻撃
+https://www.ipsj.or.jp/event/taikai/82/82PosterSession/img/portfolio/82P_1022.pdf
+
+論文に直結する文献
+国内論文（CSS2021）：気づかれにくい設定を調べ、初期設定との攻撃の違いを比較
+https://cir.nii.ac.jp/crid/1050011097168110848  (cir.nii.ac.jp)
+
+Bitter Harvest（2018）：認証情報を一切送らずに判定できると示した研究
+https://www.cl.cam.ac.uk/~amv42/papers/vetterl-clayton-bitter-harvest-woot-18.pdf  (cl.cam.ac.uk)
+
+公式リポジトリ：https://github.com/cowrie/cowrie
+まずは2番目の記事がおすすめです。本物のシェル（Bash、Dash、BusyBox）とCowrie 3.1.4を比較しているので、実験の組み方の参考になります。
+なお、記事に載っている攻撃元のURLやIPアドレスには、マルウェアの配布元が含まれる場合があるので、アクセスしないでください。  (isc.sans.edu)
