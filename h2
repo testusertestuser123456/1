@@ -1,1 +1,465 @@
 setup.sh
+
+
+
+
+#!/usr/bin/env bash
+# Cowrie と本物の SSH/Telnet の差分検証環境を作って実行する。
+#   bash setup.sh [all|up|scan|check|down] [検査ID ...]
+# 作成先を変える場合: LAB_DIR=/path/to/dir bash setup.sh
+set -euo pipefail
+LAB_DIR="${LAB_DIR:-$PWD/cowrie-diff-lab}"
+MODE="${1:-all}"; [ $# -gt 0 ] && shift
+say() { printf '\n==> %s\n' "$*"; }
+die() { printf '\nエラー: %s\n' "$*" >&2; exit 1; }
+
+case "$MODE" in all|up|scan|check|down) ;; *) die "使い方: bash setup.sh [all|up|scan|check|down]";; esac
+command -v docker >/dev/null 2>&1 || die "Docker がありません。Docker Desktop か Docker Engine を入れてください"
+docker compose version >/dev/null 2>&1 || die "docker compose (v2) が使えません"
+docker info >/dev/null 2>&1 || die "Docker に接続できません。Docker を起動するか、権限を確認してください"
+
+write_files() {
+mkdir -p "$LAB_DIR/reference" "$LAB_DIR/tester" "$LAB_DIR/results"
+cat > "$LAB_DIR/docker-compose.yml" <<'__LAB_EOF__'
+# ローカル検証専用。公開ポートはすべて 127.0.0.1 に限定している。
+name: cowrie-diff-lab
+services:
+  cowrie:                       # 検証対象: Cowrie 最新リリース
+    image: cowrie/cowrie:latest
+    pull_policy: ${COWRIE_PULL:-always}   # 起動のたびに最新を取り直す
+    environment:
+      COWRIE_TELNET_ENABLED: "yes"   # Telnet は既定で無効
+    ports:
+      - "127.0.0.1:2222:2222"   # 偽 SSH
+      - "127.0.0.1:2223:2223"   # 偽 Telnet
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  reference:                    # 対照: 本物の OpenSSH / telnetd / bash
+    build: ./reference
+    init: true
+    ports:
+      - "127.0.0.1:2224:22"     # 本物の SSH
+      - "127.0.0.1:2225:23"     # 本物の Telnet
+
+  check:                        # 差分の自動採取
+    build: ./tester
+    profiles: ["check"]
+    depends_on: [cowrie, reference]
+    volumes:
+      - ./results:/results
+__LAB_EOF__
+cat > "$LAB_DIR/reference/Dockerfile" <<'__LAB_EOF__'
+# Cowrie 3.1.14 が名乗る "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3" と同じ版を入れる。
+# この版は現在の Debian の配布元にはないため、公式の過去保管庫 snapshot.debian.org から取る。
+FROM debian:bookworm-slim
+ARG OPENSSH_VERSION=1:9.2p1-2+deb12u3
+ARG SNAPSHOT=20240910T000000Z
+ENV DEBIAN_FRONTEND=noninteractive
+RUN set -eux; \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${SNAPSHOT} bookworm main" \
+      > /etc/apt/sources.list.d/snapshot.list; \
+    apt-get -o Acquire::Retries=5 update; \
+    apt-get install -y --no-install-recommends --allow-downgrades \
+      "openssh-server=${OPENSSH_VERSION}" "openssh-client=${OPENSSH_VERSION}" \
+      "openssh-sftp-server=${OPENSSH_VERSION}" \
+      inetutils-telnetd inetutils-inetd \
+      bash busybox openssl procps iproute2 file perl python3-minimal gawk; \
+    rm -rf /var/lib/apt/lists/*
+RUN echo 'root:probe123' | chpasswd; mkdir -p /run/sshd; \
+    printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/lab.conf; \
+    echo '23 stream tcp nowait root /usr/sbin/telnetd telnetd' > /etc/lab-inetd.conf
+COPY start.sh /start.sh
+EXPOSE 22 23
+CMD ["bash", "/start.sh"]
+__LAB_EOF__
+cat > "$LAB_DIR/reference/start.sh" <<'__LAB_EOF__'
+#!/bin/bash
+set -e
+ssh-keygen -A >/dev/null
+inetutils-inetd /etc/lab-inetd.conf
+exec /usr/sbin/sshd -D -e
+__LAB_EOF__
+cat > "$LAB_DIR/tester/Dockerfile" <<'__LAB_EOF__'
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates python3-minimal libpython3-stdlib openssh-client sshpass nmap netcat-openbsd telnet \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY diffcheck.py scan.py probes.json ./
+ENTRYPOINT ["python3"]
+CMD ["/app/diffcheck.py"]
+__LAB_EOF__
+cat > "$LAB_DIR/tester/diffcheck.py" <<'__LAB_EOF__'
+#!/usr/bin/env python3
+"""Cowrie と実物の sshd/telnetd に同じ入力を送り、応答の差を並べる。
+自分のローカル検証環境専用。接続先は環境変数で変えられる。"""
+import json, os, re, socket, struct, subprocess, sys, time
+
+E = os.environ.get
+T = {
+ "cowrie": dict(ssh=(E("COWRIE_HOST", "cowrie"), int(E("COWRIE_SSH", "2222"))),
+                telnet=(E("COWRIE_HOST", "cowrie"), int(E("COWRIE_TELNET", "2223"))),
+                user=E("COWRIE_USER", "root"), pw=E("COWRIE_PASS", "probe123")),
+ "real": dict(ssh=(E("REAL_HOST", "reference"), int(E("REAL_SSH", "22"))),
+              telnet=(E("REAL_HOST", "reference"), int(E("REAL_TELNET", "23"))),
+              user=E("REAL_USER", "root"), pw=E("REAL_PASS", "probe123")),
+}
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = E("OUT_DIR", "/results")
+
+def ssh_exec(t, cmd):
+    h, p = t["ssh"]
+    a = ["sshpass", "-p", t["pw"], "ssh", "-F", "/dev/null", "-p", str(p),
+         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+         "-o", "LogLevel=ERROR", "-o", "PubkeyAuthentication=no",
+         "-o", "ConnectTimeout=10", f"{t['user']}@{h}", cmd]
+    try:
+        r = subprocess.run(a, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=25)
+        return r.stdout.decode("utf-8", "backslashreplace").replace("\r\n", "\n").rstrip("\n") + f"\n[exit {r.returncode}]"
+    except subprocess.TimeoutExpired:
+        return "[timeout]"
+
+def recv_all(s, wait=3.0):
+    b = b""; s.settimeout(wait)
+    try:
+        while True:
+            d = s.recv(4096)
+            if not d:
+                return b + b"<EOF>"
+            b += d
+    except (socket.timeout, TimeoutError):
+        return b
+    except OSError as e:
+        return b + f"<{type(e).__name__}>".encode()
+
+def kexinit(pad=None, mod=8):
+    """KEXINIT パケット。mod=13 なら RFC 4253 違反の長さになる。"""
+    lists = ["curve25519-sha256", "ssh-ed25519,rsa-sha2-256", "aes128-ctr", "aes128-ctr",
+             "hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""]
+    pl = b"\x14" + b"\0" * 16 + b"".join(struct.pack(">I", len(x)) + x.encode() for x in lists) + b"\0" + b"\0" * 4
+    n = mod - (5 + len(pl)) % mod
+    if n < 4: n += mod
+    if mod != 8 and (5 + len(pl) + n) % 8 == 0: n += mod
+    return struct.pack(">IB", len(pl) + n + 1, n) + pl + b"\0" * n
+
+def raw(addr, *chunks, wait=3.0, first=True):
+    s = socket.create_connection(addr, 10)
+    b = recv_all(s, 1.0) if first else b""
+    for c in chunks:
+        try: s.sendall(c)
+        except OSError: break
+        time.sleep(.3)
+    b2 = recv_all(s, wait); s.close()
+    return b, b2
+
+def show(b, n=300):
+    return b[:n].decode("latin1").encode("unicode_escape").decode()
+
+def server_kex(b):
+    i = b.find(b"\n") + 1; p = b[i:]
+    if len(p) < 6: return {}
+    ln, pad = struct.unpack(">IB", p[:5]); body = p[5:4 + ln]
+    if len(body) < 17 or body[0] != 20: return {}
+    o = 17; r = {}
+    for k in ["kex", "hostkey", "cipher_c2s", "cipher_s2c", "mac_c2s", "mac_s2c", "comp_c2s", "comp_s2c"]:
+        n = struct.unpack(">I", body[o:o+4])[0]; r[k] = body[o+4:o+4+n].decode(); o += 4 + n
+    pd = p[4 + ln - pad:4 + ln]
+    r["padding"] = "all NUL" if not pd.strip(b"\0") else "random/non-NUL"
+    return r
+
+def proto(t):
+    a = t["ssh"]; r = {}
+    b, _ = raw(a, wait=.2)
+    r["P01"] = show(b.split(b"\n")[0], 120)
+    b, b2 = raw(a, b"SSH-2.0-OpenSSH_9.2p1\r\n"); k = server_kex(b + b2)
+    for i, f in enumerate(["kex", "hostkey", "cipher_s2c", "mac_s2c", "comp_s2c", "padding"], 2):
+        r[f"P{i:02d}"] = k.get(f, "(取得不可)")
+    def after(x):
+        # 正規の KEXINIT は中身を省略して読みやすくする
+        i = x.find(b"\x14"); q = x
+        try:
+            if x[5] == 20:
+                n = struct.unpack(">I", x[:4])[0]; q = b"[KEXINIT]" + x[4+n:]
+        except IndexError: pass
+        return show(q) or "(無応答・接続維持)"
+    def tail(*c):
+        b, b2 = raw(a, *c); full = b + b2; return after(full[full.find(b"\n")+1:])
+    r["P08"] = tail(b"SSH-2.2-OpenSSH \r\n")
+    r["P09"] = tail(b"GET / HTTP/1.0\r\n\r\n")
+    r["P10"] = tail(b"SSH-1.5-OpenSSH\r\n")
+    r["P11"] = tail(b"SSH-2.0-OpenSSH_9.2p1\r\n", kexinit(mod=13))
+    r["P12"] = tail(b"SSH-2.0-OpenSSH_9.2p1\r\n", b"\xff\xff\xff\xff" + b"A" * 28)
+    return r
+
+IAC = 255
+def tn_neg(b, s):
+    """オプション交渉はすべて断る。文字データだけ返す。"""
+    o = bytearray(); i = 0
+    while i < len(b):
+        if b[i] != IAC: o.append(b[i]); i += 1; continue
+        if i + 1 >= len(b): break
+        c = b[i+1]
+        if c in (251, 252, 253, 254) and i + 2 < len(b):
+            if c == 253: s.sendall(bytes([IAC, 252, b[i+2]]))
+            if c == 252 and b[i+2] in (1, 3): s.sendall(bytes([IAC, 254, b[i+2]]))
+            if c == 251 and b[i+2] not in (1, 3): s.sendall(bytes([IAC, 254, b[i+2]]))
+            if c == 251 and b[i+2] in (1, 3): s.sendall(bytes([IAC, 253, b[i+2]]))
+            i += 3
+        elif c == 250:
+            j = b.find(b"\xff\xf0", i); i = len(b) if j < 0 else j + 2
+        else: i += 2
+    return bytes(o)
+
+class Telnet:
+    def __init__(s, t):
+        s.s = socket.create_connection(t["telnet"], 10); s.buf = b""
+        s.until(rb"ogin: ?$"); s.s.sendall(t["user"].encode() + b"\r\0")
+        s.until(rb"assword: ?$"); s.s.sendall(t["pw"].encode() + b"\r\0")
+        s.until(rb"[#$] ?(\x1b\[[0-9;?]*[a-z])*$", 15)
+    def until(s, pat, wait=10):
+        end = time.time() + wait
+        while time.time() < end:
+            if re.search(pat, s.buf): r, s.buf = s.buf, b""; return r
+            s.s.settimeout(max(.1, end - time.time()))
+            try: d = s.s.recv(4096)
+            except (socket.timeout, TimeoutError): break
+            if not d: break
+            s.buf += tn_neg(d, s.s)
+        r, s.buf = s.buf, b""; raise TimeoutError(show(r))
+    def run(s, cmd):
+        s.s.sendall(cmd.encode() + b"; echo ZZ''END\r\0")
+        r = s.until(rb"(?s)ZZEND\r*\n.*[#$] ?(\x1b\[[0-9;?]*[a-z])*$", 20)
+        x = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", r).decode("utf-8", "backslashreplace").replace("\r", "")
+        x = x.split("ZZEND")[0]
+        return x.split("echo ZZ''END\n", 1)[-1].rstrip("\n")
+
+def telnet_cmd(t, cmd):
+    try: c = Telnet(t); r = c.run(cmd); c.s.close(); return r
+    except Exception as e: return f"[telnet error] {type(e).__name__}: {e}"
+
+OPT = {0:"BINARY",1:"ECHO",3:"SGA",5:"STATUS",18:"LOGOUT",24:"TTYPE",31:"NAWS",32:"TSPEED",33:"LFLOW",34:"LINEMODE",35:"XDISPLOC",36:"OLD-ENVIRON",37:"AUTH",38:"ENCRYPT",39:"NEW-ENVIRON"}
+def opts(b):
+    v = {251:"WILL",252:"WONT",253:"DO",254:"DONT"}; o = []; i = 0
+    while i < len(b) - 2:
+        if b[i] == IAC and b[i+1] in v: o.append(f"{v[b[i+1]]} {OPT.get(b[i+2], b[i+2])}"); i += 3
+        else: i += 1
+    return ", ".join(o) or "(交渉なし)"
+
+def telnet_proto(t):
+    a = t["telnet"]; r = {}
+    b, b2 = raw(a, wait=.5); r["T01"] = opts(b + b2)
+    b, b2 = raw(a, b"\xff\xfb\x00\xff\xfb\x12"); r["T02"] = opts(b2)
+    s = socket.create_connection(a, 10); s.settimeout(3); x = b""; e = time.time() + 8
+    while time.time() < e and b"ogin:" not in x:
+        try: d = s.recv(4096)
+        except (socket.timeout, TimeoutError): break
+        if not d: break
+        x += tn_neg(d, s)
+    s.close(); r["T03"] = show(x)
+    return r
+
+def verdict(p, c, r):
+    if c == r: return "同じ"
+    m = p.get("real")
+    if not m: return "差あり"
+    okc, okr = bool(re.search(m, c, re.S)), bool(re.search(m, r, re.S))
+    if okr and not okc: return "**差あり**"
+    if okr and okc: return "値だけ違う"
+    return "要確認(実物も想定外)"
+
+def wait_up():
+    """起動直後の接続失敗を避けるため、4つの待受が開くまで最大60秒待つ。"""
+    for k, t in T.items():
+        for name in ("ssh", "telnet"):
+            for _ in range(60):
+                try: socket.create_connection(t[name], 2).close(); break
+                except OSError: time.sleep(1)
+            else: sys.exit(f"{k} の {name} {t[name]} に接続できません")
+
+def run():
+    wait_up()
+    P = {p["id"]: p for p in json.load(open(os.path.join(HERE, "probes.json"), encoding="utf-8"))}
+    pick = set(sys.argv[1:]); out = {k: {} for k in T}
+    for k, t in T.items():
+        print(f"[{k}] ssh={t['ssh']} telnet={t['telnet']}", file=sys.stderr)
+        out[k].update(proto(t)); out[k].update(telnet_proto(t))
+        for i, p in P.items():
+            if (pick and i not in pick) or p["via"] == "proto": continue
+            out[k][i] = (telnet_cmd if p["via"] == "telnet" else ssh_exec)(t, p["cmd"])
+    rows = []
+    for i, p in P.items():
+        if pick and i not in pick: continue
+        c, r = out["cowrie"].get(i, ""), out["real"].get(i, "")
+        rows.append(dict(id=i, title=p["title"], cmd=p["cmd"], via=p["via"], why=p["why"],
+                         verdict=verdict(p, c, r), cowrie=c, real=r))
+    return rows
+
+if __name__ == "__main__":
+    rows = run(); os.makedirs(OUT, exist_ok=True)
+    json.dump(rows, open(f"{OUT}/result.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    with open(f"{OUT}/report.md", "w", encoding="utf-8") as f:
+        f.write("# Cowrie と実物の差分\n\n| ID | 項目 | 判定 |\n|---|---|---|\n")
+        for r in rows: f.write(f"| {r['id']} | {r['title']} | {r['verdict']} |\n")
+        for r in rows:
+            f.write(f"\n## {r['id']} {r['title']}: {r['verdict'].strip('*')}\n\n~~~sh\n{r['cmd']}\n~~~\n\n{r['why']}\n\n"
+                    f"実物:\n\n~~~text\n{r['real'][:1500]}\n~~~\n\nCowrie:\n\n~~~text\n{r['cowrie'][:1500]}\n~~~\n")
+    for r in rows: print(f"{r['id']:4} {r['verdict'].strip('*'):10} {r['title']}")
+__LAB_EOF__
+cat > "$LAB_DIR/tester/scan.py" <<'__LAB_EOF__'
+#!/usr/bin/env python3
+"""ログインせずに外側から調べ、Cowrie らしさを点数にする。
+接続先は diffcheck.py と同じ環境変数。自分の検証環境専用で、公開アドレスは拒否する。"""
+import ipaddress, json, os, re, socket, subprocess, sys, time
+import diffcheck as d
+
+def guard():
+    for t in d.T.values():
+        ip = ipaddress.ip_address(socket.gethostbyname(t["ssh"][0]))
+        if ip.is_global: sys.exit(f"{ip} は公開アドレスです。検証環境の中だけで使ってください")
+
+SSH = ["ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10"]
+def ssh_info(t):
+    h, p = t["ssh"]
+    r = subprocess.run(SSH + ["-v", "-p", str(p), "-o", "PreferredAuthentications=none", f"root@{h}"],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30).stderr
+    g = lambda x: (re.findall(x, r) or [""])[0]
+    return g(r"server-sig-algs=<(.*?)>"), g(r"can continue: (\S+)")
+
+def fail_time(t, n=3):
+    """わざと間違えたパスワードで、拒否されるまでの秒数（中央値）。"""
+    h, p = t["ssh"]; v = []
+    for _ in range(n):
+        a = time.time()
+        subprocess.run(["sshpass", "-p", "123456"] + SSH + ["-p", str(p), "-o", "PubkeyAuthentication=no",
+                       "-o", "NumberOfPasswordPrompts=1", f"root@{h}", "true"],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        v.append(time.time() - a)
+    return sorted(v)[n // 2]
+
+def nmap(t):
+    h, a, b = t["ssh"][0], t["ssh"][1], t["telnet"][1]
+    try:
+        return subprocess.run(["nmap", "-Pn", "-sV", "--host-timeout", "150s", "-p", f"{a},{b}", "--script",
+            "banner,ssh2-enum-algos,ssh-hostkey,ssh-auth-methods", h], capture_output=True, text=True, timeout=180).stdout
+    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+        return f"nmap 失敗: {type(e).__name__}"
+
+def ver(b):
+    m = re.search(r"OpenSSH_(\d+)\.(\d+)", b); return (int(m[1]), int(m[2])) if m else (0, 0)
+
+# (ID, 点, 見る点, 判定, 表示する値, 理由)
+RULES = [
+ ("S01", 3, "名乗る版にない鍵交換方式", lambda x: (0, 0) < ver(x["P01"]) < (9, 9) and "mlkem768" in x["P02"], "P02",
+  "mlkem768x25519 は OpenSSH 9.9 で入った方式。古い版を名乗るなら矛盾"),
+ ("S02", 3, "RSA が ssh-rsa だけ", lambda x: "ssh-rsa" in x["P03"].split(",") and "rsa-sha2" not in x["P03"], "P03",
+  "OpenSSH は 7.2 から rsa-sha2 に対応し、8.8 から ssh-rsa を既定で無効にした"),
+ ("S03", 2, "古い暗号があり chacha20 がない", lambda x: re.search("cast128|3des", x["P04"]) and "chacha20" not in x["P04"], "P04",
+  "Cowrie の既定の暗号一覧は現在の OpenSSH の既定と違う"),
+ ("S04", 2, "hmac-md5 があり umac と etm がない", lambda x: "hmac-md5" in x["P05"] and not re.search("umac|etm", x["P05"]), "P05",
+  "Cowrie の既定の MAC 一覧は現在の OpenSSH の既定と違う"),
+ ("S05", 3, "版 2.2 を名乗ると切断する", lambda x: "major versions differ" in x["P08"], "P08", "OpenSSH は主番号が 2 なら続行する"),
+ ("S06", 3, "エラー文の行末が LF だけ", lambda x: re.search(r"string\.\\n", x["P09"]), "P09", "OpenSSH は CR LF で返す"),
+ ("S07", 3, "bad packet mod という文言", lambda x: "bad packet mod" in x["P11"], "P11", "通信部品の Twisted Conch に特有の文言"),
+ ("S08", 1, "署名方式の一覧に ssh-rsa がある", lambda x: "ssh-rsa" in x["sig"].split(","), "sig", "OpenSSH 8.8 以降の既定では出ない"),
+ ("S09", 2, "Telnet の最初の要求が NAWS だけ", lambda x: x["T01"] == "DO NAWS", "T01", "本物の telnetd は端末種別なども尋ねる"),
+ ("S10", 1, "Telnet のログイン前にホスト名がない", lambda x: x["T03"].strip() == "login:", "T03", "多くの Linux は「ホスト名 login:」と出す"),
+]
+
+def main():
+    guard(); d.wait_up(); X = {}; N = {}
+    for k, t in d.T.items():
+        print(f"[{k}] スキャン中 ...", file=sys.stderr, flush=True)
+        x = d.proto(t); x.update(d.telnet_proto(t)); x["sig"], x["auth"] = ssh_info(t)
+        x["fail"] = f"{fail_time(t):.1f} 秒"; X[k] = x; N[k] = nmap(t)
+    tot = sum(r[1] for r in RULES); out = ["# スキャン結果（ログインなし）\n"]; res = {}
+    for k in X:
+        hit = [r for r in RULES if r[3](X[k])]; s = sum(r[1] for r in hit); pc = round(100 * s / tot)
+        v = "Cowrie の可能性が高い" if pc >= 60 else "要確認" if pc >= 20 else "Cowrie の特徴はほぼない"
+        res[k] = dict(score=s, max=tot, percent=pc, verdict=v, hits=[r[0] for r in hit], data=X[k])
+        line = f"{k}: {s}/{tot} 点 ({pc}%) {v}"; print(line); out.append(f"- {line}")
+    out.append("\n| ID | 点 | 見る点 | cowrie | real |\n|---|---|---|---|---|")
+    m = lambda k, r: "**該当**" if r[3](X[k]) else "なし"
+    for r in RULES:
+        out.append(f"| {r[0]} | {r[1]} | {r[2]} | {m('cowrie', r)} | {m('real', r)} |")
+        print(f"  {r[0]} {'該当' if r[3](X['cowrie']) else 'なし':3} / {'該当' if r[3](X['real']) else 'なし':3} {r[2]}")
+    print("  (左: cowrie / 右: real)")
+    print(f"  参考: 認証失敗までの時間 cowrie {X['cowrie']['fail']} / real {X['real']['fail']}")
+    out.append("\n## 実際の応答と理由\n")
+    for r in RULES:
+        out.append(f"### {r[0]} {r[2]}\n\n理由: {r[5]}\n\n~~~text\ncowrie: {X['cowrie'][r[4]]}\nreal:   {X['real'][r[4]]}\n~~~\n")
+    out.append("### 参考（点数に入れない）\n\n~~~text\n" + "\n".join(
+        f"{n}: cowrie={X['cowrie'][i]} / real={X['real'][i]}" for n, i in
+        [("バナー", "P01"), ("認証方式", "auth"), ("認証失敗までの時間", "fail"), ("圧縮方式", "P06"), ("詰め物", "P07")]) + "\n~~~\n")
+    for k in N: out.append(f"## nmap の出力: {k}\n\n~~~text\n{N[k].strip()}\n~~~\n")
+    os.makedirs(d.OUT, exist_ok=True)
+    open(f"{d.OUT}/scan.md", "w", encoding="utf-8").write("\n".join(out))
+    json.dump(res, open(f"{d.OUT}/scan.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+if __name__ == "__main__": main()
+__LAB_EOF__
+cat > "$LAB_DIR/tester/probes.json" <<'__LAB_EOF__'
+[
+ {
+  "id": "A01",
+  "group": "A 矛盾を突く（比較相手がなくても分かる）",
+  "via": "ssh",
+  "title": "名乗るSSHの版と中のSSHの版",
+  "cmd": "ssh -V 2>&1",
+  "real": "^OpenSSH_9\\.",
+  "why": "バナーは9.2p1なのに `ssh -V` は7.9p1と答える。バナーは [ssh] version、`ssh -V` は [shell] ssh_version という別々の設定値から出ている。"
+ },
+ {
+  "id": "A02",
+  "group": "A 矛盾を突く（比較相手がなくても分かる）",
+  "via": "ssh",
+  "title": "BusyBoxの版",
+  "cmd": "busybox | head -1",
+  "real": "^BusyBox v1\\.3",
+  "why": "Debian 12を名乗るのに、BusyBoxは2012年頃の1.20.2と表示する。commands/busybox.py に固定文字列で書かれている。`head -1` も効かず全文が出る。"
+ },
+ {
+  "id": "A03",
+  "group": "A 矛盾を突く（比較相手がなくても分かる）",
+  "via": "ssh",
+  "title": "同じファイルの大きさが食い違う",
+  "cmd": "ls -lL /bin/ls; wc -c < /bin/ls",
+  "real": "root (\\d+) .*\\n\\1\\n",
+  "why": "`ls` は偽ファイルシステムに登録されたサイズ（151344）、`wc` は実際に入っている短い代用データ（336バイト）を数える。本物は必ず一致する。"
+ },
+ {
+  "id": "A04",
+  "group": "A 矛盾を突く（比較相手がなくても分かる）",
+  "via": "ssh",
+  "title": "置いたはずのプログラムが無言で成功",
+  "cmd": "cp /bin/echo /tmp/e1; /tmp/e1 hi",
+  "real": "^hi",
+  "why": "Cowrieは「実在するが中身を再現していないプログラム」を、何も出力せず成功扱いにする（shell/protocol.py の is_native_elf 分岐）。本物は実際に計算・読み取りをする。"
+ },
+ {
+  "id": "A05",
+  "group": "A 矛盾を突く（比較相手がなくても分かる）",
+  "via": "ssh",
+  "title": "別の接続からファイルが見えるか (1) 書く",
+  "cmd": "echo ok > /tmp/persist_t; cat /tmp/persist_t",
+  "real": "^ok",
+  "why": "準備。直後に読むのは両方とも成功する。"
+ },
+ {
+  "id": "A06",
+  "group": "A 矛盾を突く（比較相手がなくても分かる）",
+  "via": "ssh",
+  "title": "別の接続からファイルが見えるか (2) 読む",
+  "cmd": "cat /tmp/persist_t",
+  "real": "^ok",
+  "why": "Cowrieの偽ファイルシステムは接続ごとに独立しており、切断すると書き込みが消える。A05の後に、別の接続で実行する。"
+ },
+ {
+  "id": "B01",
+  "group": "B 計算・読み取り（出力が空になる）",
+  "via": "ssh",
+  "title": "連番",
+  "cmd": "seq 3",
+  "real": "^1\n2\n3",
+  "why": "Cowrieは「実在するが中身を再現していないプログラム」を、何も出力せず成功扱いにする（shell/protocol.py の is_native_elf 分岐）。本物は実
