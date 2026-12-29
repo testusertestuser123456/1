@@ -1,6 +1,11 @@
 setup.sh
 
 
+bash setup.sh          # 全部実行
+bash setup.sh scan     # スキャン判定だけ
+bash setup.sh check    # コマンド比較だけ
+bash setup.sh down     # 停止と削除（結果は残る）
+
 
 
 #!/usr/bin/env bash
