@@ -461,14 +461,6 @@ cat > "$LAB_DIR/tester/probes.json" <<'__LAB_EOF__'
   "why": "Cowrieの偽ファイルシステムは接続ごとに独立しており、切断すると書き込みが消える。A05の後に、別の接続で実行する。"
  },
  {
-  "id": "B01",
-  "group": "B 計算・読み取り（出力が空になる）",
-  "via": "ssh",
-  "title": "連番",
-  "cmd": "seq 3",
-  "real": "^1\n2\n3",
-  "why": "Cowrieは「実在するが中身を再現していないプログラム」を、何も出力せず成功扱いにする（shell/protocol.py の is_native_elf 分岐）。本物は実
-
 
 
 
