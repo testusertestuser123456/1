@@ -220,3 +220,11 @@ https://www.gnu.org/s/bash/manual/bash.html
 本物が別のシェル（BusyBoxなど）の場合、Cと⑨は本物でも起こるので、単独では使わないでください。また、裏に本物を置く中継モードでは、この章の差はほとんど出なくなるはずです。
 
 本物側の値は、代用のUbuntuで測ったものです。まず22222番で①〜④を打ち、同じ結果になるか確かめてください。
+
+
+検証中に切れて困る場合
+cowrie-env/docker-compose.yml の COWRIE_TELNET_ENABLED の下に、1行足します。
+      COWRIE_HONEYPOT_IDLE_TIMEOUT: "3600"
+そのあと、cowrie-env フォルダで反映します。
+docker compose up -d
+bash setup-env.sh を実行し直すと、この
