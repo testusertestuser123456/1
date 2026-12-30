@@ -228,3 +228,54 @@ cowrie-env/docker-compose.yml の COWRIE_TELNET_ENABLED の下に、1行足し�
 そのあと、cowrie-env フォルダで反映します。
 docker compose up -d
 bash setup-env.sh を実行し直すと、この
+
+
+
+
+内部（自分が運用者・ほぼ100%）
+これは議論の余地なくCowrieです。
+プロセス：twistd ... cowrie が動いている
+ファイル：etc/cowrie.cfg、var/log/cowrie/cowrie.json、share/cowrie/fs.pickle、etc/userdb.txt
+これらはCowrie公式が挙げる構成ファイルそのものです  (github)
+pgrep -af 'twistd.*cowrie'
+ls var/log/cowrie/ etc/cowrie.cfg share/cowrie/fs.pickle
+外部＋ログイン後（既定設定なら、ほぼ断定）
+1. ホスト名 svr04（一番の決め手）
+hostname; cat /etc/hostname; uname -n
+既定でsvr04と出ます。これはCowrie既定のホスト名で、Cowrieだと一発でばれる「dead giveaway」と、運用者向けの講演でも名指しされています。
+根拠：https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L29  (slideshare)
+2. 既定のホームディレクトリ /home/phil
+ls /home
+実機でphilが出ました。Cowrie既定の偽ファイルシステムには/home/philがあり、運用手順でもmv /home/philで改名する例が示されています。これもCowrie固有です。  (norma.ncirl.ie)
+3. uname -a の固定文字列
+uname -a
+Linux svr04 6.1.0-21-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03) x86_64 GNU/Linux
+svr04＋この特定のビルド文字列6.1.90-1 (2024-05-03)の組み合わせは、Cowrie既定の設定値です。
+根拠：https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L650
+4. 既知の固定文字列（版の指紋になる）
+busybox | head -1      # → BusyBox v1.20.2 ... Debian 1:1.20.0-7
+getconf PAGE_SIZE      # → 32
+これらはCowrieに同梱された固定の中身で、本物のDebianやUbuntuとは一致しません。
+HASSH（接続時の指紋）
+ログインせず、鍵交換の方式の並びからハッシュを取る方法です。実機のサーバ側HASSHは次の値でした。
+Cowrie(2222)：f56a5f5158f6aca838e7608042b69399
+本物(2224)：e42184b06d45385a906f0803d04c83da
+既知のCowrie既定値のHASSHと一致すればCowrieと判断できます。ただしこの値はCowrieの版や暗号設定で変わるので、照合表を最新に保つ必要があります。
+まとめ（確度順）
+手がかり
+確度
+固有性
+cowrie.cfg・var/log/cowrie/・twistd cowrie
+確定
+Cowrieのみ
+svr04 ＋ /home/phil ＋ 既定uname
+ほぼ断定
+Cowrie既定（Kippoは別既定）
+HASSHが既知Cowrie値と一致
+高い（版依存）
+Cowrie族
+bad packet mod などTwistedの文言
+中
+Twisted族（Kippo含む）
+注意：2〜4は「既定のまま運用している場合」です。運用者がcowrie.cfgのhostnameやfs.pickleを本物らしく直していると、これらは消えます。Vetterlらの調査では、T-Pot版のCowrieは既定ホスト名がdebnfwmgmt-02で、配布形態によって既定値が違う例もあります。それでも、通信層のずれ（前回の3〜5）とログイン後のシェルの破綻は、ホスト名を変えても残ります。  (cl.cam.ac.uk)
+svr04判定と/home/phil判定を、setup.shのスキャンに固有度の高い項目として足しましょうか？
