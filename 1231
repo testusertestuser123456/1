@@ -1,0 +1,107 @@
+# Cowrie 見破り判定表（shell / proxy / pool）
+
+> 検証: Cowrie 3.1.14（標準設定）vs 本物 OpenSSH 9.6。shell・proxy は実測、pool はドキュメント＋VM実例。
+> 🚩=おとりと露見 / 🟨=差は出るが弱い / ✅=見破れない（堅い）。
+> 使うのは自分の管理下／許可を得た機器だけ。
+
+## 表1. 接続前（外から眺める）
+
+| # | 判定に使用したコマンド(内容) | shell | proxy | pool | 正規の挙動 | 結果 |
+|---|---|---|---|---|---|---|
+| 1 | `nmap -sV -p- <IP>`（開放ポート） | 2222/2223 | 2222/2223 | 2222/2223 | 22のみ | 🚩露見 |
+| 2 | `ssh-keyscan <IP>`（ホスト鍵） | 自動生成 | 自動生成 | 自動生成 | 固有の鍵 | 🟨※2 |
+
+**結果の補足**
+- ※2: 鍵は無ければ初回自動生成されるので、鍵そのものは問題ない。ただし公開されている例の鍵や、他サーバーと同じ鍵を使い回していると、指紋が一致して一発で露見する。
+
+**根拠**: 待ち受けポートとホスト鍵の扱いは設定ファイルの既定値による。
+- https://github.com/cowrie/cowrie/blob/main/src/cowrie/data/etc/cowrie.cfg.dist
+
+## 表2. 接続直後＝ハンドシェイク（ログイン前）
+
+> 受付は全モード Cowrie 本人なので、shell/proxy/pool は同一応答。
+
+| # | 判定に使用したコマンド(内容) | shell | proxy | pool | 正規の挙動 | 結果 |
+|---|---|---|---|---|---|---|
+| 3 | `nc <IP> <port>`（バナー＝名乗り） | 9.2 Debian(既定) | 9.2 Debian(既定) | 9.2 Debian(既定) | 実機の版 | 🚩露見 |
+| 4 | `ssh -vv <IP>`（暗号の品揃え）★ | 新旧混在 | 新旧混在 | 新旧混在 | 名乗りと一致 | 🚩露見 ※4 |
+| 5 | `ssh -vv <IP>`（strict-kex） | 出さない | 出さない | 出さない | 出す | 🚩露見 ※5 |
+| 6 | `ssh -o PreferredAuthentications=none` | publickey,password | publickey,password | publickey,password | +keyboard-interactive | 🟨差 |
+| 7 | 弱パス/既知ユーザー試行 | 弱パス通す | 弱パス通す | 弱パス通す | 正しい資格のみ | 🟨※7 |
+
+**結果の補足**
+- ※4（最重要）: SSHは接続時に「使える暗号の品揃え」を見せ合う。これは本来OSの版ごとに決まっている。Cowrieは「9.2」と名乗るのに、本来もっと新しい版にしか無い暗号と、今のOpenSSHが既に捨てた古い暗号を**同時に**提示する。どの実在バージョンにも当てはまらず、作り物の決定的な証拠になる。原因はCowrieのSSHが本物OpenSSHでなくPython実装(Twisted Conch)だから。
+- ※5: 近年のOpenSSHが持つ改ざん対策(strict-kex)をCowrieは提示しない＝中身が古い実装だと分かる。
+- ※7: おとりなので弱いパスワードを通しがち。過去には作り込みユーザー `richard` が目印に使われ、検知対策で `phil` に改名された経緯がある。
+
+**根拠**
+- バナーの既定値: https://github.com/cowrie/cowrie/blob/main/src/cowrie/data/etc/cowrie.cfg.dist
+- openssh差/richard→phil/nmap検知: https://github.com/cowrie/cowrie/blob/main/CHANGELOG.rst
+
+## 表3. ログイン後（中に入って確かめる）
+
+> shell=はりぼてで露見。proxy/pool=本物なので正常に見える。
+
+| # | 判定に使用したコマンド(内容) | shell | proxy | pool | 正規の挙動 | 結果 |
+|---|---|---|---|---|---|---|
+| 8 | `cat /etc/os-release` | 空っぽ | 本物表示 | 本物表示 | OS名が出る | 🚩shellのみ |
+| 9 | `dpkg -l \| wc -l`（導入ソフト数） | 0行 | 多数 | 多数 | 多数 | 🚩shellのみ |
+| 10 | `head -c4 /bin/ls`（バイナリ中身） | 読めない | 読める | 読める | 読める | 🚩shellのみ ※10 |
+| 11 | `ls --badflag`（わざと失敗） | 文言違い+rc0 | 正常(rc2) | 正常(rc2) | rc2で失敗 | 🚩shellのみ ※11 |
+| 12 | `wget http://127.0.0.1:9/`（IP直打ち） | 名前解決する | 正常 | 正常 | すぐ接続 | 🚩shellのみ ※12 |
+| 13 | `uname -a` / `hostname` | 既定svr04/Debian6.1 | 実機 | VMの値 | 実機 | 🚩shellのみ |
+| 14 | `uptime`（稼働時間） | それらしい値 | 実値 | 実値(短め) | 実値 | ✅※14 |
+
+**結果の補足**
+- ※10: shellでは `/bin/ls` などの中身が読めない（空で返る）。そのため `md5sum /bin/ls` や `file /bin/ls` も本物と違う挙動になり、コンパイル済みバイナリは実際には実行されない。proxy/poolは本物なのでELFとして正常に読める。
+- ※11: 本物のGNU版は `unrecognized option '--badflag'` と出し、終了コードは2(失敗)。Cowrieは文言が `option --badflag not recognized` と異なり、しかも**失敗なのに終了コードが0(成功)**になる。
+- ※12: 本物のwgetはIPアドレスを直接指定した場合、名前解決(DNS)をせず即接続する。Cowrieのwgetは独自実装で、IP直打ちでも名前解決しようとするため挙動が食い違う。
+- ※14: 昔は「数秒」を返す有名な弱点だったが、現在は `boot_offset` 機能で1〜90日のそれらしい値を捏造する。**この指標はもう見破りに使えない**（＝堅くなった例）。
+
+**根拠**
+- hostname/kernel等の既定値: https://github.com/cowrie/cowrie/blob/main/src/cowrie/data/etc/cowrie.cfg.dist
+- boot_offset ほか多数の修正: https://github.com/cowrie/cowrie/blob/main/CHANGELOG.rst
+- proxy/poolが本物を使う: https://github.com/cowrie/cowrie/blob/main/README.rst
+
+## 表4. pool だけの手がかり（中身が本物なので別視点）
+
+> shellは該当せず。proxy(simple)は実機なら痕跡なし。pool はVMゆえ出る。
+
+| # | 判定に使用したコマンド(内容) | shell | proxy | pool | 正規の挙動 | 結果 |
+|---|---|---|---|---|---|---|
+| 15 | `systemd-detect-virt`（仮想化検出） | 該当せず | 実機なら無 | kvm/qemu | 物理ならnone | 🟨※15 |
+| 16 | `~/.bash_history`・`last`（生活感） | — | 実機相応 | 空で新しすぎ | 使用履歴あり | 🟨poolで不自然 |
+
+**結果の補足**
+- ※15: poolは本物OSをQEMU仮想マシンで動かすため、VMだと検出できる。ただし今どき本物サーバーもVMで動くことが多く、「VMである」こと自体はおとりの決め手にはならない。毎回リセットされるぶん「新しすぎる」ことの方が手がかりになる。
+
+**根拠**
+- https://github.com/cowrie/cowrie/blob/main/docs/BACKEND_POOL.rst
+
+## 全体まとめ
+
+| 見破りポイント | shell | proxy | pool |
+|---|---|---|---|
+| 受付のクセ(表2) | 🚩 | 🚩 | 🚩 |
+| 奥のはりぼて(表3) | 🚩 | ✅消える | ✅消える |
+| 仮想マシンっぽさ(表4) | — | ✅ | 🟨 |
+
+**一言**: 「奥の作り物」は proxy/pool で隠せるが、「受付のクセ」は全モードで隠せない。
+
+## 検証の範囲（正直なところ）
+
+| 項目 | 状態 |
+|---|---|
+| shell / proxy(simple) | 実際に動かして確認 ✅ |
+| pool | 未起動（VMイメージ無・取得元遮断）。ドキュメント＋VM実例で説明 |
+| 適用範囲 | この版(3.1.14)・標準設定での観察。版/設定で変わる |
+| 前段にCDN/別サーバー | 表2はそちらの反応になる |
+
+### 根拠リンク一覧
+- 本体: https://github.com/cowrie/cowrie
+- 設定の既定値: https://github.com/cowrie/cowrie/blob/main/src/cowrie/data/etc/cowrie.cfg.dist
+- 変更履歴: https://github.com/cowrie/cowrie/blob/main/CHANGELOG.rst
+- README: https://github.com/cowrie/cowrie/blob/main/README.rst
+- proxy: https://github.com/cowrie/cowrie/blob/main/docs/PROXY.rst
+- pool: https://github.com/cowrie/cowrie/blob/main/docs/BACKEND_POOL.rst
+- 公式ドキュメント: https://docs.cowrie.org/
