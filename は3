@@ -1,0 +1,222 @@
+前回の項目に加えて、プロセス、`/proc`、ネットワーク、パッケージ、権限、時間まで範囲を広げて測り、差が出たものはソースの行まで追います。
+
+差が多数見つかりました。使えそうな項目を対話モードでも確かめ、原因の行番号を特定します。
+
+対話モードでは、`sleep 60 &` の後にCowrieの画面が戻らなくなりました。強い手掛かりになりそうなので、時間を計って再現するか確かめます。
+
+約100個のコマンドを両方に打って比べました。前回の分も含めて、**証拠として強い順**に並べます。一番の新発見は①で、`&` を付けてもCowrieは裏で実行せず、終わるまで画面が固まります。
+
+## A. 確度：高（本物なら必ず成り立つことが破れている）
+
+**① バックグラウンド実行ができない**（新）
+
+```
+sleep 5 &
+```
+
+- Cowrie：次の入力画面が出るまで**5.06秒**（3回とも）
+- 本物：**0.05秒**（3回とも）
+- 理由：番号 `[1] 2389` を表示するだけで、実際は終わるのを待ってから次へ進む
+
+```
+1302-1323行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/shell/honeypot.py#L1302-L1323
+```
+
+**② 計算結果が出ない**
+
+```
+printf abc | sha256sum
+```
+
+- Cowrie：無出力、エラーもなし
+- 本物：`ba7816bf8f01cfea…`
+- 理由：未対応のプログラムは「何も出さずに成功」とする設計。`md5sum`、`od`、`rev`、`xargs`、`perl` も同じ
+
+```
+290-302行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/shell/protocol.py#L290-L302
+sha256sumの仕様: 6.7節
+https://www.gnu.org/software/coreutils/sha256sum
+```
+
+**③ コピーしたプログラムが動かない**（新）
+
+```
+cp /bin/ls /tmp/m; /tmp/m /etc/hostname
+```
+
+- Cowrie：無出力
+- 本物：`/etc/hostname`
+- 理由：②と同じ行。元の `/bin/ls` は動くのに、同じ中身のコピーは動かない
+
+**④ 自分のシェルが `/proc` にいない**
+
+```
+cat /proc/$$/comm
+```
+
+- Cowrie：`No such file or directory`
+- 本物：`bash`
+- 理由：`/proc` には動作中のプロセスごとにフォルダがあるはずなのに、Cowrieの番号は乱数で作っただけ
+
+```
+カーネルの説明: 1.1節
+https://www.kernel.org/doc/html/v7.4-rc2/filesystems/proc.html
+Cowrieの番号の作り方: 106行・113行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/shell/protocol.py#L106-L113
+```
+
+**⑤ ファイルサイズの食い違い**
+
+```
+ls -l /bin/ls; wc -c /bin/ls
+```
+
+- Cowrie：151344 と 336
+- 本物：同じ値
+
+```
+lsの数字の出どころ（データファイルなので行番号なし）
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/fs.pickle
+```
+
+**⑥ 乱数が読めない**（新）
+
+```
+head -c 8 /dev/urandom | wc -c
+```
+
+- Cowrie：`0`
+- 本物：`8`
+- 根拠：実測（3回とも同じ）
+
+**⑦ 書いたファイルが、入り直すと消える**
+
+```
+echo x > /tmp/keep     # exitして入り直し、cat /tmp/keep
+```
+
+- Cowrie：消えている
+- 本物：残っている
+
+```
+197-199行（接続ごとに複製して使い捨て）
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/shell/fs.py#L197-L199
+```
+
+## B. 確度：中〜高（ソースで理由まで示せる）
+
+**⑧ 接続情報が空**（新）
+
+```
+echo "C=$SSH_CONNECTION"
+```
+
+- Cowrie：`C=`
+- 本物：`C=172.18.0.1 46058 172.18.0.2 22`
+- 理由：OpenSSHは必ず設定するが、Cowrieの環境変数の一覧には無い
+
+```
+OpenSSH: 1175行
+https://github.com/openssh/openssh-portable/blob/V_9_2_P1/session.c#L1175
+Cowrie: 65-73行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/shell/session.py#L65-L73
+```
+
+**⑨ bashなのに版も乱数も空**（新）
+
+```
+echo "B=$BASH_VERSION R=$RANDOM"
+```
+
+- Cowrie：`B= R=`
+- 本物：`B=5.2.21(1)-release R=2688`
+
+```
+5.2節 Bash Variables
+https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html
+```
+
+**⑩ `umask` が効かない**（新）
+
+```
+umask 077; touch /tmp/u; ls -l /tmp/u
+```
+
+- Cowrie：`-rw-r--r--`
+- 本物：`-rw-------`
+- 理由：「何もしないコマンド」として登録されている
+
+```
+Cowrie: 305-310行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/commands/base.py#L305-L310
+umaskの仕様
+https://man7.org/linux/man-pages/man1/umask.1p.html
+```
+
+**⑪ 日付の指定を無視する**（新）
+
+```
+date -d '1970-01-02' +%s
+```
+
+- Cowrie：現在の時刻
+- 本物：`86400`
+- 理由：`+` で始まる指定しか読まない。`date +%N` の末尾が必ず `000` になるのも同じ関数
+
+```
+174行・184行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/commands/base.py#L174-L184
+```
+
+**⑫ コンパイルしたものが必ず落ちる**（新）
+
+```
+echo 'int main(){return 42;}' > /tmp/m.c; gcc /tmp/m.c -o /tmp/m2; /tmp/m2; echo $?
+```
+
+- Cowrie：`Segmentation fault` と `0`
+- 本物：gccがあれば `42`。22222番にはgccを入れていないので、エラーになる
+
+```
+206-212行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/commands/gcc.py#L206-L212
+```
+
+## C. 確度：中（bashの機能が足りない）
+
+| コマンド | Cowrie | 本物 |
+|---|---|---|
+| `echo a{1..3}` | `a{1..3}` | `a1 a2 a3` |
+| `type cd` | `command not found` | `cd is a shell builtin` |
+| `trap 'echo T' EXIT` | `command not found` | 終了時に `T` |
+| `[[ abc == a* ]] && echo ok` | `command not found` | `ok` |
+| `a=(1 2 3); echo ${a[1]}` | `syntax error` | `2` |
+| `cat <(echo sub)` | `syntax error` | `sub` |
+| `ls --color=auto` | `option not recognized` | 普通に表示 |
+| `tty` | 無出力 | `/dev/pts/0` |
+
+```
+command not foundを出す所: 1600行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/shell/honeypot.py#L1600
+波かっこ3.5.1節 / trap 4.1節 / type 4.2節 / 配列6.7節
+https://www.gnu.org/s/bash/manual/bash.html
+```
+
+## D. 差が出ず、使えないもの
+
+`id`、`pwd`、`nproc`、`sort`、`cut`、`sed`、`cat /proc/self/status`、シェルスクリプトの実行、`$((2**10))` は本物と同じでした。`ssh -V` の版の違いは、設定で直せるので弱い証拠です。
+
+## 論文で使うなら
+
+**①・②・④・⑧の4つがおすすめです。** 理由が別々なので、互いに補い合えます。
+
+- ① 処理の並行性がない
+- ② プログラムが実行されていない
+- ④ プロセスが存在しない
+- ⑧ OpenSSHが行うはずの処理がない
+
+本物が別のシェル（BusyBoxなど）の場合、Cと⑨は本物でも起こるので、単独では使わないでください。また、裏に本物を置く中継モードでは、この章の差はほとんど出なくなるはずです。
+
+本物側の値は、代用のUbuntuで測ったものです。まず22222番で①〜④を打ち、同じ結果になるか確かめてください。
